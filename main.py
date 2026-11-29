@@ -1,72 +1,146 @@
 #!/usr/bin/env python3
-"""Deliver the finished front page to the output directory.
+"""Penyalin gambar entri ke folder keluaran make.fun.
 
-The grading sandbox is a bare Python runtime: no Pillow, no fonts, no
-way to draw anything. This script therefore renders nothing. It checks
-that the pre-rendered picture stored next to it is a genuine PNG of
-the right shape and size, then carries it over byte for byte into the
-folder the harness reads. The picture itself is produced on a normal
-machine by build_entry.py and committed next to this file.
+Skrip ini hanya melakukan satu pekerjaan: memastikan berkas
+``entry.png`` yang duduk di sebelah skrip ini adalah gambar PNG
+asli berukuran 1024x1024, lalu menyalinnya apa adanya ke folder
+keluaran yang diminta. Tidak ada pengolahan piksel di sini;
+gambarnya sudah jadi, tugas skrip ini hanya mengantarnya.
+
+Folder keluaran dibaca dari variabel lingkungan
+``MAKEFUN_OUTPUT_DIR``; kalau variabel itu kosong, dipakai
+``/output`` sebagai gantinya.
 """
 
 import os
+import struct
 import sys
+from pathlib import Path
 
-SIGNATURE = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-SIDE = 1024
-BYTE_CAP = 1048576
-BLOCK = 65536
+# Delapan byte pembuka yang wajib dimiliki setiap berkas PNG.
+TANDA_PNG = b"\x89PNG\r\n\x1a\n"
 
+# Batas ukuran berkas yang diizinkan untuk gambar entri.
+BATAS_BYTE = 1024 * 1024
 
-def dimensions(path):
-    """Read width and height from the PNG header, complaining loudly."""
-    with open(path, "rb") as stream:
-        opening = stream.read(24)
-    if len(opening) < 24:
-        raise ValueError("%s is too short to be a PNG" % path)
-    if opening[:8] != SIGNATURE:
-        raise ValueError("%s does not start with the PNG signature" % path)
-    if opening[12:16] != b"IHDR":
-        raise ValueError("%s has no IHDR chunk first" % path)
-    width = int.from_bytes(opening[16:20], "big")
-    height = int.from_bytes(opening[20:24], "big")
-    return width, height
+# Lebar dan tinggi yang diharapkan dari gambar entri.
+SISIPAN_PIKSEL = 1024
+
+# Nama chunk pertama yang harus muncul setelah tanda PNG.
+NAMA_CHUNK_PERTAMA = b"IHDR"
 
 
-def carry(source, target):
-    """Copy a file in blocks so every byte arrives untouched."""
-    with open(source, "rb") as origin, open(target, "wb") as goal:
-        while True:
-            piece = origin.read(BLOCK)
-            if not piece:
-                break
-            goal.write(piece)
+def kabarkan_kegagalan(pesan):
+    """Tulis pesan ke stderr lalu keluar dengan kode gagal."""
+    print("GALAT: " + pesan, file=sys.stderr)
+    raise SystemExit(1)
 
 
-def main():
-    folder = os.path.dirname(os.path.abspath(__file__))
-    picture = os.path.join(folder, "entry.png")
-    width, height = dimensions(picture)
-    if width != SIDE or height != SIDE:
-        raise SystemExit(
-            "entry.png measures %dx%d, but the page must be %dx%d"
-            % (width, height, SIDE, SIDE)
+def ambil_folder_tujuan():
+    """Tentukan folder tujuan dari lingkungan, buat bila belum ada."""
+    nama_folder = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    folder = Path(nama_folder)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as ralat:
+        kabarkan_kegagalan(
+            "tidak bisa membuat folder keluaran %r: %s" % (nama_folder, ralat)
         )
-    total = os.path.getsize(picture)
-    if total > BYTE_CAP:
-        raise SystemExit(
-            "entry.png is %d bytes, past the %d byte ceiling" % (total, BYTE_CAP)
+    return folder
+
+
+def muat_gambar(jalur):
+    """Baca seluruh isi berkas gambar ke memori."""
+    try:
+        return jalur.read_bytes()
+    except OSError as ralat:
+        kabarkan_kegagalan("tidak bisa membaca %s: %s" % (jalur, ralat))
+
+
+def pastikan_ukuran_berkas(data, jalur):
+    """Tolak berkas yang melebihi batas ukuran entri."""
+    if len(data) > BATAS_BYTE:
+        kabarkan_kegagalan(
+            "%s berukuran %d byte, melebihi batas %d byte"
+            % (jalur.name, len(data), BATAS_BYTE)
         )
-    target_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "output")
-    os.makedirs(target_dir, exist_ok=True)
-    target = os.path.join(target_dir, "entry.png")
-    carry(picture, target)
+
+
+def pastikan_tanda_png(data, jalur):
+    """Tolak berkas yang delapan byte pertamanya bukan tanda PNG."""
+    if data[: len(TANDA_PNG)] != TANDA_PNG:
+        kabarkan_kegagalan(
+            "%s bukan berkas PNG (delapan byte pertamanya tidak cocok)"
+            % jalur.name
+        )
+
+
+def pastikan_chunk_ihdr(data, jalur):
+    """Periksa chunk pertama dan ambil lebar-tinggi dari dalamnya.
+
+    Susunan setelah tanda PNG: 4 byte panjang chunk, 4 byte nama
+    chunk, lalu isi chunk. Chunk pertama harus bernama IHDR dan
+    isinya 13 byte, dengan lebar dan tinggi masing-masing 4 byte
+    big-endian di awal.
+    """
+    posisi = len(TANDA_PNG)
+    if len(data) < posisi + 8 + 13:
+        kabarkan_kegagalan("%s terlalu pendek untuk memuat chunk IHDR" % jalur.name)
+    panjang_chunk = struct.unpack(">I", data[posisi : posisi + 4])[0]
+    nama_chunk = data[posisi + 4 : posisi + 8]
+    if nama_chunk != NAMA_CHUNK_PERTAMA:
+        kabarkan_kegagalan(
+            "chunk pertama %s adalah %r, seharusnya IHDR"
+            % (jalur.name, nama_chunk.decode("latin-1", "replace"))
+        )
+    if panjang_chunk != 13:
+        kabarkan_kegagalan(
+            "chunk IHDR %s panjangnya %d byte, seharusnya 13" % (jalur.name, panjang_chunk)
+        )
+    awal_isi = posisi + 8
+    lebar, tinggi = struct.unpack(">II", data[awal_isi : awal_isi + 8])
+    return lebar, tinggi
+
+
+def pastikan_dimensi(lebar, tinggi, jalur):
+    """Tolak gambar yang ukurannya bukan 1024x1024 piksel."""
+    if lebar != SISIPAN_PIKSEL or tinggi != SISIPAN_PIKSEL:
+        kabarkan_kegagalan(
+            "%s berdimensi %dx%d, seharusnya %dx%d"
+            % (jalur.name, lebar, tinggi, SISIPAN_PIKSEL, SISIPAN_PIKSEL)
+        )
+
+
+def antar_gambar(data, folder_tujuan, nama_berkas):
+    """Tulis salinan byte-demi-byte ke folder tujuan."""
+    tujuan = folder_tujuan / nama_berkas
+    try:
+        tujuan.write_bytes(data)
+    except OSError as ralat:
+        kabarkan_kegagalan("tidak bisa menulis %s: %s" % (tujuan, ralat))
+    return tujuan
+
+
+def jalankan():
+    folder_skrip = Path(__file__).resolve().parent
+    jalur_gambar = folder_skrip / "entry.png"
+    if not jalur_gambar.is_file():
+        kabarkan_kegagalan("berkas entry.png tidak ditemukan di %s" % folder_skrip)
+
+    isi = muat_gambar(jalur_gambar)
+    pastikan_ukuran_berkas(isi, jalur_gambar)
+    pastikan_tanda_png(isi, jalur_gambar)
+    lebar, tinggi = pastikan_chunk_ihdr(isi, jalur_gambar)
+    pastikan_dimensi(lebar, tinggi, jalur_gambar)
+
+    folder_tujuan = ambil_folder_tujuan()
+    hasil = antar_gambar(isi, folder_tujuan, "entry.png")
     print(
-        "entry.png ready: %dx%d, %d bytes, written to %s"
-        % (width, height, total, target)
+        "OK: entry.png (%dx%d, %d byte) disalin ke %s"
+        % (lebar, tinggi, len(isi), hasil)
     )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(jalankan())
